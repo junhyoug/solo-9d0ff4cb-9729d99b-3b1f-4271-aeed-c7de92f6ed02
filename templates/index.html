@@ -148,8 +148,8 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&
 const fmt = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("zh-CN", {hour12: false}) + "." + String(Math.floor((ts % 1) * 1000)).padStart(3, "0") : "—";
 const phaseClass = { healthy: "ok", monitoring: "ok", collecting: "warn", restarting: "warn", restart_failed: "bad", error: "bad", stopped: "bad", starting: "warn" };
 const phaseText = { healthy: "健康", monitoring: "监控中", collecting: "取栈中", restarting: "重启中", restart_failed: "重启失败", error: "异常", stopped: "已停止", starting: "启动中" };
-const dispositionText = { collecting: "采集中", kept: "保留原进程", restarted: "已重启", restart_failed: "重启失败", superseded: "旧进程事件" };
-const dispositionClass = { collecting: "collecting", kept: "kept", restarted: "restarted", restart_failed: "restarted", superseded: "late" };
+const dispositionText = { collecting: "采集中", kept: "保留原进程", restarted: "已重启", restart_failed: "重启失败", superseded: "旧进程事件", aborted: "关停中止" };
+const dispositionClass = { collecting: "collecting", kept: "kept", restarted: "restarted", restart_failed: "restarted", superseded: "late", aborted: "late" };
 const collectionText = { running: "进行中", done: "已取得", error: "取栈失败", timed_out: "超时未回报" };
 
 let toastTimer = null;

@@ -77,6 +77,7 @@ class Config:
             collection_timeout=env_float("COLLECTION_TIMEOUT_MS", 6000.0) / 1000.0,
             report_delay=env_float("REPORT_DELAY_MS", 0.0) / 1000.0,
             restart_cooldown=env_float("RESTART_COOLDOWN_MS", 1000.0) / 1000.0,
+            startup_timeout=env_float("STARTUP_TIMEOUT_MS", 8000.0) / 1000.0,
             py_spy=os.environ.get("PY_SPY_BIN", ""),
             dump_command=shlex.split(override) if override else None,
         )
@@ -145,8 +146,17 @@ class OpsController:
         self._start_lock = threading.Lock()
         self._spawn_lock = threading.Lock()
         self._stop = threading.Event()
+        # Set by stop(): this controller instance is terminal, so a request
+        # racing the shutdown cannot revive a supervisor after we cleaned up.
+        self._shutdown = False
         self._supervisor: Optional[threading.Thread] = None
         self._instance: Optional[WorkerInstance] = None
+        # Every sample process we own (current or still waiting for readiness)
+        # and every stack-capture process group.  Shutdown drains these so no
+        # child outlives the service.
+        self._procs: set[subprocess.Popen] = set()
+        self._captures: set[subprocess.Popen] = set()
+        self._threads: set[threading.Thread] = set()
         self._generation = 0
         self._phase = "starting"
         self._last_probe: Optional[dict[str, Any]] = None
@@ -161,33 +171,143 @@ class OpsController:
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
         with self._start_lock:
+            if self._shutdown:
+                # The service is going away; a late request must not start a
+                # new supervisor (and a new sample) during shutdown.
+                return
             if self._supervisor and self._supervisor.is_alive():
                 return
             self._stop.clear()
             self._supervisor = threading.Thread(
                 target=self._supervise, name="ops-supervisor", daemon=True
             )
+            with self._lock:
+                self._threads.add(self._supervisor)
             self._supervisor.start()
 
     def stop(self) -> None:
+        # Order matters: signal first, interrupt the waits inside the current
+        # incident, then wait for the supervisor to leave its incident, and
+        # finally kill the sample and the whole capture group.  Only when no
+        # child is left do we call the service stopped.
+        with self._start_lock:
+            self._shutdown = True
         self._stop.set()
+        self._interrupt_incident()
         sup = self._supervisor
-        if sup and sup.is_alive():
-            sup.join(timeout=3.0)
+        if sup and sup.is_alive() and sup is not threading.current_thread():
+            sup.join(timeout=5.0)
         with self._lock:
             inst = self._instance
             self._instance = None
-            self._phase = "stopped"
         if inst is not None:
             self._terminate(inst.proc)
+        # Anything spawned but not published as the current instance (a
+        # replacement sample still waiting for readiness) and every capture
+        # group must be gone before stop() returns.
+        leftover = self._drain_processes()
+        leftover += self._join_workers()
+        with self._lock:
+            self._instance = None
+            # "stopped" is only reported once every child and thread has been
+            # confirmed gone; anything left is an error, not a clean stop.
+            self._phase = "stopped" if leftover == 0 else "error"
+
+    def _join_workers(self) -> int:
+        """Wait for incident threads; return how many are still alive."""
+        with self._lock:
+            workers = list(self._threads)
+        for thread in workers:
+            if thread is not threading.current_thread() and thread.is_alive():
+                thread.join(timeout=3.0)
+        with self._lock:
+            alive = {t for t in list(self._threads) if t.is_alive()}
+            self._threads = alive
+            leftover_procs = len(self._procs) + len(self._captures)
+        if alive or leftover_procs:
+            names = ", ".join(sorted(t.name for t in alive)) or "—"
+            self._last_error = (
+                f"关停时仍有 {leftover_procs} 个子进程、{len(alive)} 个线程"
+                f"未确认退出：{names}"
+            )
+        return len(alive) + leftover_procs
+
+    def _interrupt_incident(self) -> None:
+        """Break the waits a running incident may be stuck in.
+
+        The incident runs on the supervisor thread.  Killing the capture group
+        makes the capture's communicate() return, and the stop event abbreviates
+        the report delay and the supervisor's own waits.  The prober is bounded
+        by the probe timeout.
+        """
+        self._stop.set()
+        with self._lock:
+            captures = list(self._captures)
+        for proc in captures:
+            self._kill_capture(proc)
+
+    @staticmethod
+    def _capture_group_alive(proc: subprocess.Popen) -> bool:
+        """Whether anything in the capture's process group is still running."""
+        try:
+            os.killpg(proc.pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def _drain_processes(self) -> int:
+        """Terminate every sample/capture process this controller owns.
+
+        Repeats until the registries are empty, which also covers a process
+        registered by a worker thread that was still running when stop began.
+        A capture counts as gone only when its whole process group is gone
+        (the leader may exit while a wrapper's children live on).  Returns the
+        number of processes that could not be confirmed gone.
+        """
+        for _ in range(3):
+            with self._lock:
+                procs = list(self._procs)
+                captures = list(self._captures)
+            if not procs and not captures:
+                return 0
+            for proc in captures:
+                self._kill_capture(proc)
+            for proc in procs:
+                self._terminate(proc)
+            for proc in captures:
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+            with self._lock:
+                dead_procs = {p for p in self._procs if p.poll() is not None}
+                dead_captures = {
+                    p for p in self._captures
+                    if p.poll() is not None and not self._capture_group_alive(p)
+                }
+                self._procs.difference_update(dead_procs)
+                self._captures.difference_update(dead_captures)
+        with self._lock:
+            leftovers = len(self._procs) + len(self._captures)
+        if leftovers:
+            self._last_error = f"关停时仍有 {leftovers} 个子进程未确认退出"
+        return leftovers
 
     def _set_error(self, message: str) -> None:
         with self._lock:
             self._last_error = message
             self._phase = "error"
 
+    def _unregister(self, registry: set[subprocess.Popen], proc: subprocess.Popen) -> None:
+        with self._lock:
+            registry.discard(proc)
+
     def _ensure_worker(self) -> WorkerInstance:
         with self._lock:
+            if self._stop.is_set():
+                raise OpsError("运维服务正在停止")
             if (
                 self._instance is not None
                 and self._instance.proc.poll() is None
@@ -200,6 +320,8 @@ class OpsController:
         # The spawn lock keeps concurrent callers from creating two workers.
         with self._spawn_lock:
             with self._lock:
+                if self._stop.is_set():
+                    raise OpsError("运维服务正在停止")
                 if (
                     self._instance is not None
                     and self._instance.proc.poll() is None
@@ -211,9 +333,19 @@ class OpsController:
                 self._phase = "starting" if generation == 1 else "restarting"
             instance = self._spawn_worker(generation)
             with self._lock:
-                self._instance = instance
-                self._phase = "healthy"
-                self._last_error = None
+                stopping = self._stop.is_set()
+                if stopping:
+                    # stop() ran while we were waiting for readiness; it may
+                    # already have drained us, but make sure we are not left
+                    # behind or published as current.
+                    self._procs.discard(instance.proc)
+                else:
+                    self._instance = instance
+                    self._phase = "healthy"
+                    self._last_error = None
+            if stopping:
+                self._terminate(instance.proc)
+                raise OpsError("运维服务正在停止")
             return instance
 
     def _spawn_worker(self, generation: int) -> WorkerInstance:
@@ -221,33 +353,43 @@ class OpsController:
         if not os.path.exists(script):
             raise OpsError(f"样例脚本不存在: {script}")
         cmd = [sys.executable, "-u", script, "--port", str(self.config.port)]
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-        )
-        deadline = time.monotonic() + self.config.startup_timeout
-        last_error = "尚未就绪"
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise OpsError(f"样例进程启动即退出，返回码 {proc.returncode}")
-            ok, data, err = self._http_json(
-                self.config.port, "/admin/state", timeout=0.3
+        with self._lock:
+            if self._stop.is_set():
+                raise OpsError("运维服务正在停止")
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
             )
-            if ok and data and data.get("pid") == proc.pid:
-                return WorkerInstance(
-                    generation=generation,
-                    pid=proc.pid,
-                    port=self.config.port,
-                    started_at=time.time(),
-                    proc=proc,
+            self._procs.add(proc)
+        try:
+            deadline = time.monotonic() + self.config.startup_timeout
+            last_error = "尚未就绪"
+            while time.monotonic() < deadline:
+                if self._stop.is_set():
+                    raise OpsError("运维服务正在停止")
+                if proc.poll() is not None:
+                    raise OpsError(f"样例进程启动即退出，返回码 {proc.returncode}")
+                ok, data, err = self._http_json(
+                    self.config.port, "/admin/state", timeout=0.3
                 )
-            last_error = str(err) if err else "PID 不匹配或服务未就绪"
-            time.sleep(0.1)
-        self._terminate(proc)
-        raise OpsError(f"样例进程 {proc.pid} 在 {self.config.startup_timeout:.1f}s 内未就绪: {last_error}")
+                if ok and data and data.get("pid") == proc.pid:
+                    return WorkerInstance(
+                        generation=generation,
+                        pid=proc.pid,
+                        port=self.config.port,
+                        started_at=time.time(),
+                        proc=proc,
+                    )
+                last_error = str(err) if err else "PID 不匹配或服务未就绪"
+                self._stop.wait(0.1)
+            raise OpsError(f"样例进程 {proc.pid} 在 {self.config.startup_timeout:.1f}s 内未就绪: {last_error}")
+        except Exception:
+            self._unregister(self._procs, proc)
+            self._terminate(proc)
+            raise
 
     @staticmethod
     def _terminate(proc: subprocess.Popen) -> None:
@@ -335,12 +477,18 @@ class OpsController:
                 if self._stop.wait(self.config.restart_cooldown):
                     break
             except Exception as exc:
+                if self._stop.is_set():
+                    # Shutdown (or a stop-aborted spawn) is not a loop error.
+                    break
                 self._set_error(f"监管循环异常: {exc}")
                 if self._stop.wait(1.0):
                     break
 
     # ------------------------------------------------------------------ incident
     def _run_incident(self, instance: WorkerInstance, cause: str) -> None:
+        if self._stop.is_set():
+            # A stop request arrived between the failing probe and this call.
+            return
         now = time.time()
         mono = time.monotonic()
         with self._lock:
@@ -379,11 +527,21 @@ class OpsController:
             name=f"incident-probe-{episode.id}",
             daemon=True,
         )
+        with self._lock:
+            self._threads.add(collector)
+            self._threads.add(prober)
         collector.start()
         prober.start()
 
         remaining = max(0.0, episode.deadline_mono - time.monotonic())
-        collector.join(timeout=remaining)
+        # Join in short slices so a stop request interrupts the wait even when
+        # the capture or its report delay would otherwise run for many seconds.
+        collector.join(timeout=min(remaining, 0.2))
+        while collector.is_alive() and not self._stop.is_set():
+            remaining = episode.deadline_mono - time.monotonic()
+            if remaining <= 0:
+                break
+            collector.join(timeout=min(remaining, 0.2))
 
         # Close the decision window.  Anything the collector reports after this
         # point is archived on the episode as late evidence and is not used for
@@ -397,6 +555,15 @@ class OpsController:
 
         prober_stop.set()
         prober.join(timeout=self.config.probe_timeout + 0.5)
+
+        if self._stop.is_set():
+            # Shut down in the middle of an incident: do not decide, and above
+            # all do not restart.  stop() owns the cleanup from here.
+            with self._lock:
+                if episode.disposition == "collecting":
+                    episode.disposition = "aborted"
+                    episode.reason = "运维服务正在停止，本次事件中止，未做处置。"
+            return
 
         # If the capture finished before the deadline and no successful probe
         # was seen during the window, use one final fresh probe as the "new
@@ -518,9 +685,23 @@ class OpsController:
                 )
             return
 
+        if self._stop.is_set():
+            with self._lock:
+                episode.disposition = "aborted"
+                episode.reason = (
+                    f"{timeout_note} {evidence}，但运维服务正在停止，未重启进程。"
+                )
+            return
+
         new_instance = self._restart_instance(instance)
         with self._lock:
-            if new_instance is not None:
+            if self._stop.is_set():
+                # Shutdown raced the restart; never report a healthy phase.
+                episode.disposition = "aborted"
+                episode.reason = (
+                    f"{timeout_note} {evidence}，但运维服务正在停止，未重启进程。"
+                )
+            elif new_instance is not None:
                 episode.disposition = "restarted"
                 episode.reason = (
                     f"{timeout_note} {evidence}，未确认恢复；已终止 PID {episode.pid}，"
@@ -551,16 +732,31 @@ class OpsController:
             self._instance = None
             self._phase = "restarting"
         self._terminate(instance.proc)
+        with self._lock:
+            self._procs.discard(instance.proc)
+            if self._stop.is_set():
+                return None
         try:
             fresh = self._spawn_worker(generation)
         except Exception as exc:
+            if self._stop.is_set():
+                # Shutdown aborted the spawn; this is not a restart failure.
+                return None
             self._set_error(f"重启样例进程失败: {exc}")
             return None
         with self._lock:
-            self._instance = fresh
-            self._last_error = None
-            self._last_probe = None
-            self._phase = "healthy"
+            if self._stop.is_set():
+                self._unregister(self._procs, fresh.proc)
+                stopping = True
+            else:
+                stopping = False
+                self._instance = fresh
+                self._last_error = None
+                self._last_probe = None
+                self._phase = "healthy"
+        if stopping:
+            self._terminate(fresh.proc)
+            return None
         return fresh
 
     # ------------------------------------------------------------------ stack capture
@@ -584,22 +780,31 @@ class OpsController:
         if cmd:
             proc: Optional[subprocess.Popen] = None
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    errors="replace",
-                    start_new_session=True,
-                )
+                with self._lock:
+                    if self._stop.is_set():
+                        raise OpsError("运维服务正在停止")
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        errors="replace",
+                        start_new_session=True,
+                    )
+                    # Register under the lock so stop() can never miss a group
+                    # that was just started.
+                    self._captures.add(proc)
                 try:
                     output, _ = proc.communicate(timeout=timeout)
                 except subprocess.TimeoutExpired:
                     # Kill the whole capture group (a wrapper may have spawned
                     # children) so nothing keeps writing after we give up.
                     self._kill_capture(proc)
-                    output, _ = proc.communicate(timeout=2.0)
+                    try:
+                        output, _ = proc.communicate(timeout=2.0)
+                    except subprocess.TimeoutExpired as exc:
+                        output = exc.output or ""
                     captured_at = time.time()
                     error = (
                         f"取栈超时：{timeout:.2f}s 内未完成，已终止采集进程"
@@ -620,18 +825,26 @@ class OpsController:
                         )
             except Exception as exc:
                 captured_at = time.time()
-                error = f"取栈失败: {exc}"
+                if not self._stop.is_set():
+                    error = f"取栈失败: {exc}"
             finally:
-                if proc is not None and proc.poll() is None:
-                    self._kill_capture(proc)
+                if proc is not None:
+                    if proc.poll() is None:
+                        self._kill_capture(proc)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                    self._unregister(self._captures, proc)
 
         # Reporting delay is applied *after* capture on purpose: the UI can
         # delay the report to exercise the deadline and late-stack paths.  It
         # is the value captured when the incident opened, not the live setting,
         # so an operator changing the delay mid-incident does not move this
-        # capture's report time.
+        # capture's report time.  The wait returns early on shutdown so a
+        # delayed report cannot hold up the stop.
         if episode.report_delay > 0:
-            time.sleep(episode.report_delay)
+            self._stop.wait(episode.report_delay)
 
         reported_at = time.time()
         with self._lock:

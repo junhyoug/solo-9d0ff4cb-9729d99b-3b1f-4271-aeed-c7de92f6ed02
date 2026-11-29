@@ -40,6 +40,7 @@ python app.py                   # http://127.0.0.1:8000
    - 重启先把代数加一、把 `self._instance` 置空，再做耗时的终止/启动，避免竞态窗口。
    - 时到后**开始**的探测不算采集窗口证据（它证明不了采集期间已恢复）。
 5. **退避**：每轮事件后等待 `RESTART_COOLDOWN_MS`；同一进程在取栈期间不会重复开事件（监管循环被事件阻塞）。监管循环检查到自身结果属于旧代数时会等待一个探测间隔，避免连续失败时忙转。
+6. **关停**：`stop()` 先置停止标志，再打断事件里的等待（`killpg(SIGKILL)` 取栈进程组、提前结束取栈回报延迟），然后等监管线程退出，最后逐个结束样例进程与所有在途进程/取栈组，并确认退出后才把阶段置为 `stopped`。关停期间不做判定、不重启；若自动重启已拉起替换样例但还在等就绪，该进程也会被收回，迟到的就绪结果不能把状态改回健康（`_ensure_worker` / `_restart_instance` 在发布结果前检查停止标志）。中止的事件标记为 `aborted`。
 
 ## 关键配置（环境变量）
 
@@ -51,6 +52,7 @@ python app.py                   # http://127.0.0.1:8000
 | `INCIDENT_PROBE_INTERVAL_MS` | 500 | 取栈期间探测间隔 |
 | `COLLECTION_TIMEOUT_MS` | 6000 | 取栈时限，也是判定窗口 |
 | `RESTART_COOLDOWN_MS` | 1000 | 处置后的冷却 |
+| `STARTUP_TIMEOUT_MS` | 8000 | 样例进程启动/重启后等待就绪的时限 |
 | `REPORT_DELAY_MS` | 0 | 启动时的默认取栈回报延迟（页面上可改，只作用于新事件） |
 | `PY_SPY_BIN` | 空 | py-spy 路径；为空时用 `PATH` 里的 `py-spy` |
 | `DUMP_CMD` | 空 | 测试/特殊环境用：替换取栈命令，支持 `{pid}` 占位符 |
@@ -60,21 +62,21 @@ python app.py                   # http://127.0.0.1:8000
 
 - `sample_worker.py`：`ThreadingHTTPServer`，3 个压缩线程持续做 zlib 压缩；`/ping` 在“失联”模式下阻塞，`/admin/*` 始终可用。启动时调用 `prctl(PR_SET_PTRACER_ANY)`，让同 uid 的 py-spy 能穿透 `yama/ptrace_scope=1`。
 - `ops_controller.py`：监管线程 + 事件线程 + 取栈线程。状态都用锁保护；取栈用独立进程组，超时整组杀掉；回报延迟取自事件开始时的快照。
-- `app.py`：单进程 Flask（gunicorn 1 worker + 8 threads）。监管状态是进程内内存态，**不能多 worker**，否则每个 worker 都会拉起并监管自己的样例进程。进程退出时通过 `atexit` 走一遍 `controller.stop()`。
+- `app.py`：单进程 Flask（gunicorn 1 worker + 8 threads）。监管状态是进程内内存态，**不能多 worker**，否则每个 worker 都会拉起并监管自己的样例进程。进程退出时通过 `atexit` 走一遍 `controller.stop()`（gunicorn 的 worker 正常退出会跑 `atexit`；`stop()` 本身也能在重复调用下安全返回）。
 - 样例进程的 stdin 由父进程持有，父进程退出（含 SIGKILL）时样例读到 EOF 自行退出；不用 `PR_SET_PDEATHSIG`，因为父进程是多线程的，内核按 fork 线程计，请求线程结束会误杀健康子进程（实测踩到过）。
 - 监管在页面首次请求时惰性启动（`before_request`），因此“页面打开到首次探测”的间隔取决于第一个请求的时间；进程本身从 `controller.start()` 到就绪实测约 0.1s。
 
 ## 实测
 
-环境说明：本机没有 Docker CLI，也没有可用的容器运行时，因此**未实际执行 `docker compose up`**；Compose 文件只做了 YAML 解析校验。功能实测是在本机 Python 3.11.2 虚拟环境里用 `gunicorn 27.0.1`（与镜像 CMD 相同参数）和真实 `py-spy 0.4.4` 完成的。依赖版本已在 `requirements.txt` 锁定。
+环境说明：本机没有 Docker CLI，也没有可用的容器运行时（尝试过静态 `dockerd`，但当前会话没有 root、`unshare` 用户命名空间被拒绝，无法起守护进程），因此**未实际执行 `docker compose up`**；Compose 文件只做了 YAML 解析校验。功能实测是在本机 Python 3.11.2 环境里用 `gunicorn 27.0.1`（与镜像 CMD 相同参数）和真实 `py-spy 0.4.4` 完成的。依赖版本已在 `requirements.txt` 锁定。
 
 ### 单元测试
 
 ```bash
-python -I -m unittest discover -s tests -p 'test_*.py' -v   # 12 passed
+python -I -m unittest discover -s tests -p 'test_*.py' -v   # 18 passed
 ```
 
-覆盖：恢复则保留、最新探测失败则重启、到时后开始的探测不算证据、旧事件不能处置新进程、重启竞态、探测窗口过滤、延迟参数边界、采集进程组被杀、`{pid}` 替换与环境变量解析。
+覆盖：恢复则保留、最新探测失败则重启、到时后开始的探测不算证据、旧事件不能处置新进程、重启竞态、探测窗口过滤、延迟参数边界、采集进程组被杀、`{pid}` 替换与环境变量解析；以及 6 项关停用例（取栈中关停、回报等待中关停、等待替换样例就绪时关停、迟到就绪不能改成健康、停止后不再拉起监管、`stop()` 幂等）。
 
 ### 端到端实测
 
@@ -97,21 +99,38 @@ python -I tests/e2e_check.py --base http://127.0.0.1:8101     # 全部检查通�
 
 | 场景 | 条件 | 结果 |
 | --- | --- | --- |
-| A | 探测超时；取栈 0.06s 成功；期间一直无响应 | 取栈时限内完成；未确认恢复 → 重启，PID 2158 → 2252，取得 7 个线程的真实栈 |
+| A | 探测超时；取栈 0.06s 成功；期间一直无响应 | 取栈时限内完成；未确认恢复 → 重启，PID 3538 → 3954，取得 7 个线程的真实栈 |
 | B | 取栈耗时 1.2s；期间恢复响应 | 采集窗口内新探测成功 → 保留，PID 不变；栈为原进程、`late=false` |
-| C | **取栈超时**：采集挂起 30s，时限 3s | 3.1s 关闭判定（未等采集）；标记 `timed_out`；记录“取栈超时：3.00s 内未完成，已终止采集进程”；期间探测 4 次；→ 重启 |
+| C | **取栈超时**：采集挂起 30s，时限 3s | 3.2s 关闭判定（未等采集）；标记 `timed_out`；记录“取栈超时：3.00s 内未完成，已终止采集进程”；期间探测 4 次；→ 重启 |
 | D | **取栈回报延迟 5s**（采集很快，回报晚于 3s 时限） | 按时限关闭 → 重启；5s 后迟到栈仍归档，`late=true`、PID/代数属原进程；处置结果不变；新 PID 名下无旧栈 |
 | E | 持续无响应，取栈期间 | 不为同一 PID 重复开事件；只处置一次，旧 PID 仅一条记录 |
 
-另有一次受控计时实测（B 的加强版）：触发后 +1.04s 恢复，+0.80s 的探测成功、+1.24s 的探测成功，栈 +1.26s 回报 → `kept`，保留 PID 3197。
+### 关停实测
+
+```bash
+python -I tests/shutdown_check.py --python /path/to/python --py-spy /path/to/py-spy
+```
+
+脚本自己按镜像 CMD 的参数起 gunicorn（1 worker / 8 threads），通过页面 API 制造现场，再给 master 发 SIGTERM（即 Compose 停止服务的方式），随后检查 master 的全部后代进程。
+
+| 场景 | 现场 | 结果 |
+| --- | --- | --- |
+| capture | 样例失联、取栈中（采集命令是带子进程的 `sh -c 'sleep 60 & sleep 60'`，时限 30s） | 0.76s 内关停；样例子进程与采集进程组（含孙进程）全部退出；事件标记 `aborted`，未重启 |
+| delayed | 取栈已完成、正卡在 20s 的回报延迟里 | 0.77s 内关停，回报等待被打断；无残留进程 |
+| replacement | 样例失联后重启，替换样例已拉起但一直不就绪（就绪等待 30s） | 0.26s 内关停；未就绪的替换样例被收回；无残留进程；迟到的就绪结果没有把状态改成健康 |
+
+三种现场下 master 退出后按进程树枚举均为 0 个后代。另做了一次最坏情况计时：样例子进程故意忽略 SIGTERM 时，`stop()` 走 terminate → 3s 超时 → kill 的兜底路径，共 3.00s 完成，阶段为 `stopped`。
 
 ### 清理验证
 
-给 gunicorn master 发 SIGTERM 后，样例子进程 200ms 内自行退出，无残留端口/进程。
+- 容器/进程正常停止：给 gunicorn master 发 SIGTERM 后，样例、取栈进程组均被回收（即上面的关停实测）。
+- 服务被强杀（SIGKILL，无法运行 `stop()`）时，样例进程仍会因 stdin EOF 自行退出（`sample_worker.py` 的 watchdog）；采集进程组此时不受控，属于已知限制。
 
 ## 余项与已知限制
 
-- **未在容器内实跑**：本机无 Docker，镜像构建与 Compose 启动未验证；`Dockerfile` 未安装额外 apt 包以外的东西，但 `py-spy` 能否在容器内 attach 取决于运行时的 seccomp/yama 配置。若被拒，可在 Compose 里加 `cap_add: [SYS_PTRACE]`（文件里已有注释）。
+- **未在容器内实跑**：本机无 Docker（无守护进程，且无 root/用户命名空间权限），镜像构建与 Compose 启动未验证；`Dockerfile` 未安装额外 apt 包以外的东西，但 `py-spy` 能否在容器内 attach 取决于运行时的 seccomp/yama 配置。若被拒，可在 Compose 里加 `cap_add: [SYS_PTRACE]`（文件里已有注释）。
+- **关停依赖 `atexit`**：gunicorn worker 正常退出会执行 `atexit`，`controller.stop()` 在其中完成回收；若运行时直接 SIGKILL 进程（或 `stop()` 自己超过 gunicorn 的 `graceful_timeout` 被 SIGKILL），只能依赖样例的 stdin EOF 兜底，取栈进程组可能残留。
+- **关停不写"已处置"**：关停时正在采集/判定的那一次事件标记为 `aborted`，不会附带"未确认恢复"的重启结论；这是刻意的，避免把运维停机误读成一次故障处置。
 - **py-spy 阻塞式 dump 有固有停顿**：`py-spy dump` 会短暂暂停目标进程，这是取栈本身的开销；页面只控制“取栈”和“回报”的时序，不改变 py-spy 行为。
 - **延迟只对新事件生效**：修改回报延迟不会移动已开始事件的回报时间（刻意如此，避免操作中途改变判定窗口）。
 - **单实例内存态**：重启本服务会丢失历史事件与代数计数；多副本部署需要额外的分布式协调，当前明确只支持单实例。
